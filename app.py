@@ -3,7 +3,7 @@ import re
 import threading
 import time
 from urllib.parse import urljoin
-from flask import Flask, Response, abort
+from flask import Flask, Response, abort, request
 import requests
 
 app = Flask(__name__)
@@ -14,6 +14,9 @@ MASTER_URL = (
 )
 ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof"
 ERA_SEP = "-"
+
+# 0 = kırpma kapalı (tüm pencereyi korur); pozitif değer = sondan N segment tutar
+MAX_SEGMENTS = 0
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0",
@@ -291,7 +294,88 @@ def get_or_set_crea_start(quality: str, block_key: str, candidate_ms: int) -> in
         return candidate_ms
 
 
-def process_variant_playlist(content: str, quality: str) -> str:
+def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
+    """Sondan max_segments adet segment bloğunu korur; header ve sequence değerlerini günceller."""
+    if max_segments <= 0:
+        return out_lines
+
+    header_lines: list[str] = []
+    base_media_seq = 0
+    base_disc_seq = 0
+    blocks: list[list[str]] = []
+    current_block: list[str] = []
+    seen_first_extinf = False
+
+    for line in out_lines:
+        if line.startswith("#EXT-X-MEDIA-SEQUENCE:"):
+            m = MEDIA_SEQ_RE.search(line)
+            if m:
+                base_media_seq = int(m.group(1))
+            continue
+        if line.startswith("#EXT-X-DISCONTINUITY-SEQUENCE:"):
+            m = DISC_SEQ_RE.search(line)
+            if m:
+                base_disc_seq = int(m.group(1))
+            continue
+
+        if not seen_first_extinf and line.startswith("#"):
+            header_lines.append(line)
+            continue
+
+        if line.startswith("#EXTINF:"):
+            seen_first_extinf = True
+            current_block.append(line)
+            continue
+
+        if line == "#EXT-X-DISCONTINUITY" and not current_block:
+            if blocks:
+                blocks[-1].append(line)
+            else:
+                header_lines.append(line)
+            continue
+
+        if not line.startswith("#"):
+            current_block.append(line)
+            blocks.append(current_block)
+            current_block = []
+            continue
+
+        current_block.append(line)
+
+    if current_block:
+        blocks.append(current_block)
+
+    if len(blocks) <= max_segments:
+        return out_lines
+
+    dropped = len(blocks) - max_segments
+    kept_blocks = blocks[-max_segments:]
+
+    dropped_disc = 0
+    for blk in blocks[:dropped]:
+        dropped_disc += sum(1 for ln in blk if ln == "#EXT-X-DISCONTINUITY")
+
+    new_media_seq = base_media_seq + dropped
+    new_disc_seq = base_disc_seq + dropped_disc
+
+    rebuilt: list[str] = []
+    for ln in header_lines:
+        rebuilt.append(ln)
+        if ln == "#EXT-X-VERSION:3":
+            rebuilt.append(f"#EXT-X-MEDIA-SEQUENCE:{new_media_seq}")
+            rebuilt.append(f"#EXT-X-DISCONTINUITY-SEQUENCE:{new_disc_seq}")
+
+    if "#EXT-X-VERSION:3" not in header_lines:
+        rebuilt.insert(1 if rebuilt and rebuilt[0] == "#EXTM3U" else 0, f"#EXT-X-MEDIA-SEQUENCE:{new_media_seq}")
+        rebuilt.insert(2 if rebuilt and rebuilt[0] == "#EXTM3U" else 1, f"#EXT-X-DISCONTINUITY-SEQUENCE:{new_disc_seq}")
+
+    for blk in kept_blocks:
+        rebuilt.extend(blk)
+
+    return rebuilt
+
+
+def process_variant_playlist(content: str, quality: str, max_segments: int = MAX_SEGMENTS) -> str:
     raw_lines = content.splitlines()
     out_lines: list[str] = []
 
@@ -316,7 +400,6 @@ def process_variant_playlist(content: str, quality: str) -> str:
     crea_anchor_epoch_ms: int | None = None
     last_crea_ts_ms: int | None = None
     last_era_ts_ms: int | None = None
-    last_crea_extinf_idx: int | None = None
     crea_segment_idx = 0
     just_exited_crea = False
 
@@ -396,7 +479,6 @@ def process_variant_playlist(content: str, quality: str) -> str:
 
                 if last_extinf_idx is not None:
                     upsert_extinf_adv(out_lines, last_extinf_idx, ["ADV-IN=0", "ADV-TYPE=ADV"])
-                    last_crea_extinf_idx = last_extinf_idx
                 out_lines.append(seg_out)
             else:
                 crea_segment_idx += 1
@@ -416,8 +498,6 @@ def process_variant_playlist(content: str, quality: str) -> str:
                 else:
                     seg_out = full_seg_url
 
-                if last_extinf_idx is not None:
-                    last_crea_extinf_idx = last_extinf_idx
                 out_lines.append(seg_out)
 
             with STATE_LOCK:
@@ -430,6 +510,8 @@ def process_variant_playlist(content: str, quality: str) -> str:
                 }
             continue
 
+        last_extinf_idx = find_last_extinf_index(out_lines)
+
         if in_crea:
             in_crea = False
             just_exited_crea = True
@@ -440,15 +522,13 @@ def process_variant_playlist(content: str, quality: str) -> str:
 
             if anchor_ms is not None and end_epoch_ms is not None and end_epoch_ms >= anchor_ms:
                 diff_ms = end_epoch_ms - anchor_ms
-                target_idx = last_crea_extinf_idx if last_crea_extinf_idx is not None else find_last_extinf_index(out_lines)
-                if target_idx is not None:
-                    upsert_extinf_adv(out_lines, target_idx, [f"ADV-OUT={diff_ms}"])
+                if last_extinf_idx is not None:
+                    upsert_extinf_adv(out_lines, last_extinf_idx, [f"ADV-OUT={diff_ms}"])
 
             crea_block_key = None
             crea_start_ts_ms = None
             crea_anchor_epoch_ms = None
             last_crea_ts_ms = None
-            last_crea_extinf_idx = None
 
             with STATE_LOCK:
                 ACTIVE_CREA_STATE.pop(quality, None)
@@ -456,7 +536,6 @@ def process_variant_playlist(content: str, quality: str) -> str:
         seg_ts_ms = extract_segment_ts_ms(full_seg_url)
         if seg_ts_ms is not None:
             if just_exited_crea and last_era_ts_ms is not None and seg_ts_ms <= last_era_ts_ms:
-                # Reklam çıkışında son era.ts ile birebir aynı damgayı çakıştırma
                 seg_ts_ms = last_era_ts_ms + 10_000
                 full_seg_url = re.sub(
                     r"([_-])\d{10,}(\.ts(?:\?.*)?)$",
@@ -474,6 +553,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
         if first_extinf is not None:
             upsert_extinf_adv(out_lines, first_extinf, [f"ADV-OUT={pending_seq_jump_out_ms}"])
 
+    out_lines = trim_leading_segments(out_lines, max_segments)
     return "\n".join(out_lines) + "\n"
 
 
@@ -486,8 +566,16 @@ def master():
 def variant(quality: str):
     if quality not in QUALITY_MAP:
         abort(404)
+    raw_max = request.args.get("max_segments", "").strip()
+    max_segments = MAX_SEGMENTS
+    if raw_max.isdigit():
+        max_segments = int(raw_max)
     try:
-        processed = process_variant_playlist(get_variant_playlist_cached(quality), quality)
+        processed = process_variant_playlist(
+            get_variant_playlist_cached(quality),
+            quality,
+            max_segments=max_segments,
+        )
         return Response(processed, mimetype="application/vnd.apple.mpegurl")
     except requests.RequestException as exc:
         return Response(f"#EXTM3U\n#EXT-X-ERROR: {exc}\n", status=502)
