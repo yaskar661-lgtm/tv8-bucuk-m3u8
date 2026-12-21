@@ -12,7 +12,7 @@ MASTER_URL = (
     "https://tv8.daioncdn.net/tv8bucuk/tv8bucuk.m3u8"
     "?app=bf58ab52-4865-4c81-b223-26b41009801e&ce=3"
 )
-ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8bucuk"
+ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof"
 ERA_SEP = "-"
 
 HEADERS = {
@@ -51,6 +51,7 @@ SEGMENT_TS_RE = re.compile(r"[_-](\d{10,})(?:_era)?\.ts(?:\?.*)?$")
 DISC_SEQ_RE = re.compile(r"#EXT-X-DISCONTINUITY-SEQUENCE:(\d+)")
 MEDIA_SEQ_RE = re.compile(r"#EXT-X-MEDIA-SEQUENCE:(\d+)")
 CREA_UUID_RE = re.compile(r"/crea/([0-9a-fA-F-]{8,})/")
+CHANNEL_SLUG_RE = re.compile(r"https?://[^/]+/([^/]+)/")
 ADV_PAIR_RE = re.compile(r"ADV-(?:IN|OUT|TYPE)=[^,\s]+")
 
 SESSION = requests.Session()
@@ -74,8 +75,16 @@ def snap_to_10s_ms(ts_ms: int) -> int:
     return (ts_ms // 10_000) * 10_000
 
 
-def build_era_url(quality: str, ts_ms: int) -> str:
-    return f"{ERA_BASE}/tv8bucuk_{quality}{ERA_SEP}{ts_ms}_era.ts"
+def extract_channel_slug(url: str, fallback: str = "tv8bucuk") -> str:
+    m = CHANNEL_SLUG_RE.search(url)
+    if not m:
+        return fallback
+    slug = m.group(1).strip()
+    return slug or fallback
+
+
+def build_era_url(channel: str, quality: str, ts_ms: int) -> str:
+    return f"{ERA_BASE}/{channel}/{channel}_{quality}{ERA_SEP}{ts_ms}_era.ts"
 
 
 def extract_segment_ts_ms(url: str) -> int | None:
@@ -290,7 +299,6 @@ def process_variant_playlist(content: str, quality: str) -> str:
     base_media_seq = extract_sequence_value(raw_lines, MEDIA_SEQ_RE)
     window_start_ms = find_first_program_date_epoch_ms(raw_lines)
 
-    # İstekler arası DISCONTINUITY-SEQUENCE artışını kontrol et
     disc_seq_jumped = False
     with STATE_LOCK:
         prev_disc_seq = LAST_DISC_SEQ.get(quality)
@@ -310,6 +318,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
     last_era_ts_ms: int | None = None
     last_crea_extinf_idx: int | None = None
     crea_segment_idx = 0
+    just_exited_crea = False
 
     has_any_crea_in_window = any("crea" in ln for ln in raw_lines if not ln.startswith("#"))
     pending_seq_jump_out_ms: int | None = None
@@ -341,6 +350,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
             continue
 
         full_seg_url = urljoin(MASTER_URL, line)
+        channel_slug = extract_channel_slug(full_seg_url, fallback="tv8bucuk")
         _ = base_media_seq + seg_count
         seg_count += 1
 
@@ -355,8 +365,9 @@ def process_variant_playlist(content: str, quality: str) -> str:
 
             if not in_crea:
                 in_crea = True
+                just_exited_crea = False
                 crea_segment_idx = 1
-                crea_block_key = f"{crea_uuid}:{base_disc_seq + disc_count}"
+                crea_block_key = f"{channel_slug}:{crea_uuid}:{base_disc_seq + disc_count}"
 
                 chosen_ts_str = url_ts or lookback_ts
                 if chosen_ts_str:
@@ -376,7 +387,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
                     crea_anchor_epoch_ms = iso_epoch_ms if iso_epoch_ms is not None else cached_start_ms
                     last_crea_ts_ms = base_ms
                     last_era_ts_ms = base_ms
-                    seg_out = build_era_url(quality, base_ms)
+                    seg_out = build_era_url(channel_slug, quality, base_ms)
                 else:
                     crea_start_ts_ms = None
                     crea_anchor_epoch_ms = iso_epoch_ms
@@ -401,7 +412,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
                         next_ms = last_era_ts_ms + 10_000
                     last_crea_ts_ms = next_ms
                     last_era_ts_ms = next_ms
-                    seg_out = build_era_url(quality, next_ms)
+                    seg_out = build_era_url(channel_slug, quality, next_ms)
                 else:
                     seg_out = full_seg_url
 
@@ -411,6 +422,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
 
             with STATE_LOCK:
                 ACTIVE_CREA_STATE[quality] = {
+                    "channel": channel_slug,
                     "block_key": crea_block_key,
                     "start_ms": crea_start_ts_ms,
                     "anchor_ms": crea_anchor_epoch_ms,
@@ -420,6 +432,7 @@ def process_variant_playlist(content: str, quality: str) -> str:
 
         if in_crea:
             in_crea = False
+            just_exited_crea = True
             crea_segment_idx = 0
 
             end_epoch_ms = find_program_date_epoch_ms(raw_lines, idx)
@@ -441,12 +454,21 @@ def process_variant_playlist(content: str, quality: str) -> str:
                 ACTIVE_CREA_STATE.pop(quality, None)
 
         seg_ts_ms = extract_segment_ts_ms(full_seg_url)
-        if seg_ts_ms is not None and (last_era_ts_ms is None or seg_ts_ms > last_era_ts_ms):
-            last_era_ts_ms = seg_ts_ms
+        if seg_ts_ms is not None:
+            if just_exited_crea and last_era_ts_ms is not None and seg_ts_ms <= last_era_ts_ms:
+                # Reklam çıkışında son era.ts ile birebir aynı damgayı çakıştırma
+                seg_ts_ms = last_era_ts_ms + 10_000
+                full_seg_url = re.sub(
+                    r"([_-])\d{10,}(\.ts(?:\?.*)?)$",
+                    rf"\g<1>{seg_ts_ms}\2",
+                    full_seg_url,
+                )
+            if last_era_ts_ms is None or seg_ts_ms > last_era_ts_ms:
+                last_era_ts_ms = seg_ts_ms
+        just_exited_crea = False
 
         out_lines.append(full_seg_url)
 
-    # Pencere içinde crea kalmadan DISCONTINUITY-SEQUENCE arttıysa ilk segmentte kapanışı notla
     if pending_seq_jump_out_ms is not None:
         first_extinf = next((i for i, l in enumerate(out_lines) if l.startswith("#EXTINF:")), None)
         if first_extinf is not None:
