@@ -8,7 +8,7 @@ app = Flask(__name__)
 
 MASTER_URL = (
     "https://tv8.daioncdn.net/tv8bucuk/tv8bucuk.m3u8"
-    "?app=7ddc255a-ef47-4e81-ab14-c0e5f2949788&ce=3"
+    "?app=bf58ab52-4865-4c81-b223-26b41009801e&ce=3"
 )
 ERA_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8bucuk"
 ERA_SEP = "-"
