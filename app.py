@@ -18,13 +18,15 @@ MASTER_URL = (
     "https://tv8.daioncdn.net/tv8bucuk/tv8bucuk.m3u8"
     "?app=bf58ab52-4865-4c81-b223-26b41009801e&ce=3"
 )
+DAION_1080P_PDT_URL = (
+    "https://tv8.daioncdn.net/tv8bucuk/tv8bucuk_1080p.m3u8"
+    "?app=bf58ab52-4865-4c81-b223-26b41009801e&ce=3"
+)
 ERCDN_BASE = "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof"
 DEFAULT_ERA_URL = (
     "https://rkhubpaomb.turknet.ercdn.net/fwjkgpasof/tv8bucuk/tv8bucuk_1080p-1798034400000_era.ts"
 )
 
-# True yaparsan _era.ts path'indeki eski epoch'u PDT slotuna göre günceller;
-# origin 404 verirse False bırakıp sadece ts= query'sini hizala.
 REWRITE_ERA_PATH = False
 
 # 0 = kırpma kapalı; pozitif değer = sondan N segment tutar
@@ -34,6 +36,7 @@ MAX_DISCONTINUITY_SEGMENTS = 0
 
 MASTER_TTL_SEC = 10.0
 VARIANT_TTL_SEC = 1.5
+DAION_PDT_TTL_SEC = 2.0
 ERCDN_CACHE_TTL_SEC = 1.5
 ERCDN_STALE_MAX_SEC = 300.0
 ERCDN_PREWARM_INTERVAL_SEC = 4.0
@@ -84,6 +87,7 @@ SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
 SAFE_CHANNEL_RE = re.compile(r"^[a-z0-9_-]+$")
 ERA_TS_RE = re.compile(r"_era\.ts(?:\?.*)?$", re.IGNORECASE)
 ERA_PATH_EPOCH_RE = re.compile(r"(-\d{10,})(?=_era\.ts$)", re.IGNORECASE)
+SEGMENT_EPOCH_RE = re.compile(r"-(\d{10,})(?:\.ts)?(?:$|\?)", re.IGNORECASE)
 
 SESSION = requests.Session()
 SESSION.headers.update(HEADERS)
@@ -94,6 +98,7 @@ NEG_CACHE: dict[str, float] = {}
 MASTER_CACHE: dict[str, object] = {"expires": 0.0, "text": None, "variants": {}}
 VARIANT_CACHE: dict[str, tuple[float, float, str]] = {}
 VARIANT_LAST_GOOD_URL: dict[str, str] = {}
+DAION_PDT_CACHE: dict[str, tuple[float, float, str]] = {}
 ERCDN_CACHE: dict[str, tuple[float, float, str]] = {}
 SEQ_URL_MAP: OrderedDict[tuple[str, int], str] = OrderedDict()
 
@@ -221,6 +226,21 @@ def _get_cached_with_swr(
     finally:
         with STATE_LOCK:
             IN_FLIGHT.discard(key)
+
+
+def fetch_daion_1080p_pdt_manifest() -> str | None:
+    try:
+        return _get_cached_with_swr(
+            key="daion:1080p:pdt",
+            url=DAION_1080P_PDT_URL,
+            ttl_sec=DAION_PDT_TTL_SEC,
+            stale_max_sec=ERCDN_STALE_MAX_SEC,
+            cache_dict=DAION_PDT_CACHE,
+        )
+    except Exception:
+        with STATE_LOCK:
+            cached = DAION_PDT_CACHE.get("daion:1080p:pdt")
+        return cached[2] if cached is not None else None
 
 
 def _touch_ercdn_target(name: str, quality: str) -> None:
@@ -410,6 +430,18 @@ def parse_pdt_decimal_sec(val: str) -> Decimal | None:
         return None
 
 
+def extract_first_pdt_sec(manifest_text: str | None) -> Decimal | None:
+    if not manifest_text:
+        return None
+    for ln in manifest_text.splitlines():
+        m = PDT_LINE_RE.match(ln.strip())
+        if m:
+            parsed = parse_pdt_decimal_sec(m.group(1))
+            if parsed is not None:
+                return parsed
+    return None
+
+
 def decimal_sec_to_epoch_ms(sec: Decimal, quantum_ms: int = ERA_QUANT_MS, rounding=ROUND_DOWN) -> int:
     exact_ms = sec * Decimal(1000)
     if quantum_ms <= 1:
@@ -431,6 +463,16 @@ def format_decimal_pdt(sec: Decimal) -> str:
     epoch_sec, rem_ms = divmod(ms_int, 1000)
     dt = datetime.fromtimestamp(epoch_sec, tz=timezone.utc)
     return f"{dt.strftime('%Y-%m-%dT%H:%M:%S')}.{rem_ms:03d}Z"
+
+
+def extract_segment_epoch_ms(url: str) -> int | None:
+    path = urlsplit(url).path
+    m = SEGMENT_EPOCH_RE.search(path)
+    if not m:
+        return None
+    raw = m.group(1)
+    val = int(raw)
+    return val * 1000 if len(raw) == 10 else val
 
 
 def parse_extinf(line: str) -> tuple[Decimal, str, list[str]]:
@@ -518,20 +560,6 @@ def extract_era_urls(ercdn_manifest: str | None, name: str, quality: str) -> lis
     return urls
 
 
-def dedupe_consecutive_pdt(lines: list[str]) -> list[str]:
-    cleaned: list[str] = []
-    last_pdt: str | None = None
-    for line in lines:
-        if line.startswith("#EXT-X-PROGRAM-DATE-TIME:"):
-            if line == last_pdt:
-                continue
-            last_pdt = line
-        elif line.startswith("#EXTINF:"):
-            last_pdt = None
-        cleaned.append(line)
-    return cleaned
-
-
 def collapse_adjacent_discontinuities(lines: list[str]) -> list[str]:
     cleaned: list[str] = []
     prev_was_disc = False
@@ -548,7 +576,11 @@ def collapse_adjacent_discontinuities(lines: list[str]) -> list[str]:
     return cleaned
 
 
-def clean_ad_discontinuities_and_pdt(lines: list[str]) -> list[str]:
+def clean_ad_discontinuities_and_pdt(
+    lines: list[str],
+    source_m3u8: str | None = None,
+    source_base_url: str | None = None,
+) -> list[str]:
     items: list[dict[str, object]] = []
     header: list[str] = []
     pending_tags: list[str] = []
@@ -564,8 +596,7 @@ def clean_ad_discontinuities_and_pdt(lines: list[str]) -> list[str]:
         m_pdt = PDT_LINE_RE.match(s)
         if m_pdt:
             pending_pdt = m_pdt.group(1).strip()
-            if not seen_seg:
-                header.append(s)
+            # Header'da mükerrer PDT bırakma; ilk PDT 1080p kaynağından gelecek
             continue
         m_ext = EXTINF_RE.match(s)
         if m_ext:
@@ -642,33 +673,31 @@ def clean_ad_discontinuities_and_pdt(lines: list[str]) -> list[str]:
         else:
             updated_header.append(h)
 
-    cur_sec: Decimal | None = None
-    prev_dur: Decimal | None = None
+    # Tek kaynak: 1080p m3u8 içeriğinden ilk PDT'yi al
+    pdt_source_m3u8 = fetch_daion_1080p_pdt_manifest() or source_m3u8
+    first_1080p_pdt = extract_first_pdt_sec(pdt_source_m3u8)
+
+    cur_sec: Decimal | None = first_1080p_pdt
     rendered: list[str] = list(updated_header)
 
     for idx, item in enumerate(out_items):
-        pdt_raw = item["pdt"]
         dur = to_decimal_dur(item["dur"])  # type: ignore[arg-type]
         is_ad = bool(item["is_ad"])
         next_is_ad = (idx + 1 < len(out_items)) and bool(out_items[idx + 1]["is_ad"])
 
-        if isinstance(pdt_raw, str):
-            parsed = parse_pdt_decimal_sec(pdt_raw)
-            if parsed is not None:
-                if cur_sec is None:
-                    cur_sec = parsed
-                else:
-                    expected_sec = cur_sec + (prev_dur if prev_dur is not None else Decimal("0"))
-                    gap = abs(parsed - expected_sec)
-                    if gap > MAX_PDT_GAP_SEC:
-                        cur_sec = expected_sec
-                    else:
-                        cur_sec = parsed
+        if idx == 0:
+            if cur_sec is None:
+                pdt_raw = item["pdt"]
+                parsed = parse_pdt_decimal_sec(pdt_raw) if isinstance(pdt_raw, str) else None
+                cur_sec = parsed if parsed is not None else Decimal(str(time.time()))
+            effective_sec = cur_sec
+        else:
+            effective_sec = (cur_sec if cur_sec is not None else Decimal(str(time.time()))) + prev_dur  # type: ignore[operator]
+            cur_sec = effective_sec
 
         for t in item["tags"]:  # type: ignore[arg-type]
             rendered.append(t)
 
-        effective_sec = cur_sec if cur_sec is not None else Decimal(str(time.time()))
         rendered.append(f"#EXT-X-PROGRAM-DATE-TIME:{format_decimal_pdt(effective_sec)}")
 
         ext_line = str(item["extinf"])
@@ -685,12 +714,10 @@ def clean_ad_discontinuities_and_pdt(lines: list[str]) -> list[str]:
             url = url[:-1]
 
         prev_dur = dur
-        cur_sec = effective_sec + dur
-
         rendered.append(ext_line)
         rendered.append(url)
 
-    return collapse_adjacent_discontinuities(dedupe_consecutive_pdt(rendered))
+    return collapse_adjacent_discontinuities(rendered)
 
 
 def trim_leading_segments(out_lines: list[str], max_segments: int) -> list[str]:
@@ -931,7 +958,11 @@ def splice_variant_with_ercdn(
     if in_crea:
         _reset_crea(None)
 
-    out = clean_ad_discontinuities_and_pdt(out)
+    out = clean_ad_discontinuities_and_pdt(
+        out,
+        source_m3u8=source_m3u8,
+        source_base_url=source_base_url,
+    )
 
     max_dur = 10
     for ln in out:
@@ -969,6 +1000,7 @@ def health():
         return jsonify(
             status="ok",
             master_ttl_left=round(max(0.0, float(MASTER_CACHE["expires"]) - now), 2),  # type: ignore[arg-type]
+            daion_pdt_cached="daion:1080p:pdt" in DAION_PDT_CACHE,
             variants_cached=sorted(VARIANT_CACHE.keys()),
             ercdn_cached=sorted(ERCDN_CACHE.keys()),
             active_ercdn_targets=[f"{k[0]}:{k[1]}" for k in ACTIVE_ERCDN_TARGETS.keys()],
@@ -1053,6 +1085,7 @@ def segment_redirect(quality: str, sequence: int):
             target = SEQ_URL_MAP.get((quality, sequence), "")
     if not target.startswith(("http://", "https://")):
         abort(404)
+
 
 
     return redirect(target, code=302)
